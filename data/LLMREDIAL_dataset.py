@@ -1,16 +1,35 @@
 import getpass
 import os
 import json
-from Tools import read_dialogue, read_user_data, read_jsonl, read_json, get_conversation_by_id
 from tqdm import tqdm
 import re
 #load dataset into turns
 
+try:
+    from Tools import read_dialogue, read_user_data, read_jsonl, read_json, get_conversation_by_id
+except ImportError:
+    read_dialogue = None
+    read_user_data = None
+    read_jsonl = None
+    read_json = None
+    get_conversation_by_id = None
+
 DATASET="/local/home/ranasal/Mem_Auig_v2/datasets/LLM-REDIAL/Movie"
-all_conversations= read_dialogue(DATASET+'/Conversation.txt') #TODO update
 USER_CONVERSATIONS=DATASET+'/user_conversations.json'
 CONV_LABELS=DATASET+'/conversation_label.json'
 CONV=DATASET+'/Conversation.txt'
+
+
+def _load_all_conversations():
+    if read_dialogue is None:
+        return []
+    try:
+        return read_dialogue(CONV)
+    except Exception:
+        return []
+
+
+all_conversations = _load_all_conversations()
 
 class Dialogue:
     def __init__(self,dialogue_id):
@@ -102,6 +121,8 @@ def load_dialogue_ids(filename,ids):
     return dialogues
 '''
 def load_dialogue_ids(ids):
+    if get_conversation_by_id is None:
+        raise ImportError("Tools.get_conversation_by_id is required to load dialogue ids.")
     dialogues=[]
     for id in ids:
         d=Dialogue(id)
@@ -126,8 +147,9 @@ def load_users(filename=DATASET+"/user_ids.json"):
         users.append(User(user_id,user_num))
     return users
 
-all_conversations= read_dialogue(DATASET+'/Conversation.txt') #TODO update
 def load_users_data(filename=DATASET+"/final_data.jsonl"):
+    if read_jsonl is None or get_conversation_by_id is None:
+        raise ImportError("Tools.read_jsonl and Tools.get_conversation_by_id are required to load user data.")
     users=[]
     print("Loading user data")
     final_data = read_jsonl(filename)
@@ -185,27 +207,38 @@ def conversation_labels():#TODO find a better way to locate users from dialogues
         json.dump(conv_label, f, indent=4)
     return
 
-def mask_text(label,dialogue,mask='[MASK]'):#dialogue list of turns
-    masked=[]
-    label=label.lower()
-    label=label.replace('vhs','')
-    label = re.sub(r'[^a-zA-Z0-9\s:]','',label)
-    label=label.strip()
+def normalize_label(label):
+    cleaned = label.lower().replace('vhs', '')
+    cleaned = re.sub(r'[^a-zA-Z0-9\s:]', '', cleaned)
+    return cleaned.strip()
+
+
+def normalize_turn(text):
+    cleaned = text.lower().strip()
+    return re.sub(r'[^a-zA-Z0-9\s:]', '', cleaned)
+
+
+def mask_dialogue_turns(label, dialogue, mask='[MASK]'):
+    masked = []
+    normalized_label = normalize_label(label)
     for text in dialogue:
-        text=text.lower().strip()
-        text = re.sub(r'[^a-zA-Z0-9\s:]','',text)
-        text = re.sub(re.escape(label),'[MASK]',text)
-        text = text.strip().replace(label,'[MASK]')#in case one was missed
-        try:
-            matches=[match.group(0) for match in re.finditer(label,text)]
-            if matches:
-                greatest_overlap=max(matches,key=lambda x:(text.index(x),len(x)))
-                print("\ngreatest overlap",greatest_overlap)
-                text=text.replace(greatest_overlap,"[MASK]",1)
-        except:
-            text = re.sub(re.escape(label),'[MASK]',text)
-        masked.append(text)
-    print('label',label,'dialogue',dialogue,'\n>>>>>>>text',masked)
+        normalized_text = normalize_turn(text)
+        if normalized_label:
+            normalized_text = normalized_text.replace(normalized_label, mask)
+        masked.append(normalized_text)
+    return masked
+
+
+def split_at_first_mask(masked_turns, mask='[MASK]'):
+    for idx, text in enumerate(masked_turns):
+        if mask in text:
+            return masked_turns[:idx], masked_turns[idx:]
+    return masked_turns[:1], masked_turns[1:]
+
+
+def mask_text(label,dialogue,mask='[MASK]'):#dialogue list of turns
+    masked = mask_dialogue_turns(label, dialogue, mask=mask)
+    print('label',normalize_label(label),'dialogue',dialogue,'\n>>>>>>>text',masked)
     return masked
 
 def cutt_conversations():
@@ -222,14 +255,9 @@ def cutt_conversations():
             label= conv_label_map[conv.conversation_id]
         except:
             continue
-        masked = mask_text(item_map[label[0]],conv.dialogue,'[MASK]')
-        cut=[]
-        for i in range(len(masked) - 1, -1, -1):
-            if '[MASK]' in masked[i]:
-                cut=masked[:i-1]
-                conv_cutts[conv.conversation_id]={'Cut':cut,'label':masked[i:]}
-        if cut == []:
-            conv_cutts[conv.conversation_id]={'Cut':masked[0],'label':masked[1:]}
+        masked = mask_dialogue_turns(item_map[label[0]], conv.dialogue, '[MASK]')
+        cut, label_part = split_at_first_mask(masked, '[MASK]')
+        conv_cutts[conv.conversation_id] = {'Cut': cut, 'label': label_part}
 
     with open(DATASET+'/conversations_cut.json', 'w') as f:
         print('dumping',len(conv_cutts))
